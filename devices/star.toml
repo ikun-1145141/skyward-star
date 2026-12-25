@@ -11,7 +11,10 @@ width = 1440
 height = 3200
 density = 560
 diagonal = 6.81
-corner_radius = 184
+# Top rounded corner radius and top-left punch-hole cutout bounding box
+# (M 0,0 H 232 V 137 H 0 V 0 Z @left) from DisplayDeviceInfo.
+corner_radius = 196
+cutout_left = 232
 
 [touch]
 # Ignore the rear screen's cyttsp5_mt multitouch input device.

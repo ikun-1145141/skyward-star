@@ -327,6 +327,10 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+    /// Horizontal width in pixels of a top-left display cutout (punch-hole
+    /// camera) that the status bar clock shifts past.
+    #[serde(default)]
+    pub cutout_left: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]

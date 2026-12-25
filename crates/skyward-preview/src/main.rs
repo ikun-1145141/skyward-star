@@ -1927,6 +1927,7 @@ fn main() -> Result<()> {
     for (name, screen, dark, act) in moments {
         let mut app = opened(screen, w, h, ppd);
         app.set_screen_corners(cfg.display.corner_radius as f32);
+        app.set_cutout_left(cfg.display.cutout_left as f32);
         app.state.dark = dark;
         app.frame(&fonts, &info);
         app.tick(0);

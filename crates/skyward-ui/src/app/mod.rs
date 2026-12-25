@@ -1419,6 +1419,8 @@ pub struct App {
     split: Option<split::Split>,
     /// How round the screen's corners are, in pixels.
     corners: f32,
+    /// Width of a top-left display cutout (punch-hole camera), in pixels.
+    cutout_left: f32,
     dirty: bool,
     w: u32,
     h: u32,
@@ -1500,6 +1502,7 @@ impl App {
             backdrop: None,
             split,
             corners: 0.0,
+            cutout_left: 0.0,
             dirty: true,
             w,
             h,
@@ -1582,13 +1585,27 @@ impl App {
         self.corners = radius;
     }
 
+    /// A top-left display cutout extends `inset` pixels from the left edge:
+    /// shift the status bar clock past it so the camera hole does not cover it.
+    pub fn set_cutout_left(&mut self, inset: f32) {
+        self.cutout_left = inset.max(0.0);
+    }
+
+    pub(super) fn with_cutout(&self, mut t: Theme) -> Theme {
+        if self.cutout_left > 0.0 {
+            t.m.status_x = t.m.status_x.max(self.cutout_left + t.m.dp(8.0));
+        }
+        t
+    }
+
     pub fn theme(&self) -> Theme {
         let w = self.pane_w();
-        if self.state.dark {
+        let t = if self.state.dark {
             Theme::dark(w, self.h, self.px_per_dp)
         } else {
             Theme::light(w, self.h, self.px_per_dp)
-        }
+        };
+        self.with_cutout(t)
     }
 
     pub fn screen(&self) -> Screen {
