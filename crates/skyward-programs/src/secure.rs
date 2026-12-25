@@ -187,12 +187,7 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let (credentials, credentials_kind) = offered(phone, CREDENTIALS).context("the phone describes no credential service")?;
     let (boot, boot_kind) = offered(phone, BOOT).context("the phone describes no boot control")?;
     if credentials_kind == Kind::Hidl || boot_kind == Kind::Hidl {
-        let directory = phone
-            .programs
-            .iter()
-            .find(|p| p.name == HARDWARE_DIRECTORY && phone.carries(p))
-            .context("the phone has hardware services of the older kind, and no directory for them among the programs its scripts name")?;
-        start(&mut out, started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY), Vec::new()));
+        start(&mut out, hardware_directory(phone)?);
     }
     let ready = |name: String, kind: Kind| match kind {
         Kind::Aidl => Ready::Service(name),
@@ -211,6 +206,17 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let registers = besides(phone, program, &boot, alone);
     start(&mut out, started(phone, program, ready(boot, boot_kind), registers));
     Ok(out)
+}
+
+/// The directory for hardware services of the older kind (`hwservicemanager`),
+/// as the installed system's init scripts describe it.
+pub fn hardware_directory(phone: &Phone) -> Result<Started> {
+    let directory = phone
+        .programs
+        .iter()
+        .find(|p| p.name == HARDWARE_DIRECTORY && phone.carries(p))
+        .context("the phone has hardware services of the older kind, and no directory for them among the programs its scripts name")?;
+    Ok(started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY), Vec::new()))
 }
 
 /// The description that tells of the service `name`, where it is the one

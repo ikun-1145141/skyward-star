@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use skyward_config::Service;
 use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
-use skyward_programs::secure::{self, Driver, Step};
+use skyward_programs::secure::{self, Driver, Started, Step};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +20,9 @@ pub struct Found {
     /// what the recovery's is told of, so that each of the phone's
     /// programs registers there all it registers on the phone.
     pub described: Vec<String>,
+    /// The phone's own directory for hardware services of the older kind
+    /// (`hwservicemanager`), where its partitions carry one.
+    pub hardware_directory: Option<Started>,
     /// What to do to use the phone's keys, in order, or why the partitions
     /// do not say.
     pub steps: Result<Vec<Step>>,
@@ -41,7 +44,11 @@ pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found>
         name(&unnamed)?;
         phone = read(slot, libraries)?;
     }
-    Ok(Found { described: phone.told_of(), steps: secure::steps(&phone) })
+    Ok(Found {
+        described: phone.told_of(),
+        hardware_directory: secure::hardware_directory(&phone).ok(),
+        steps: secure::steps(&phone),
+    })
 }
 
 /// The phone as the partitions of the slot's installed system describe it,

@@ -49,11 +49,15 @@ pub struct Ramdisk {
 }
 
 impl Ramdisk {
-    /// Unpack an LZ4 (legacy framing) compressed newc archive, as Android
-    /// boot images carry.
+    /// Unpack an LZ4 (legacy framing) or gzip compressed newc archive, as
+    /// Android boot images carry.
     pub fn decode(compressed: &[u8]) -> Result<Self> {
         let mut cpio = Vec::new();
-        lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
+        if compressed.starts_with(&[0x1f, 0x8b]) {
+            flate2::read::GzDecoder::new(compressed).read_to_end(&mut cpio).context("gzip decode")?;
+        } else {
+            lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
+        }
         let mut entries = Vec::new();
         let mut rest = Cursor::new(cpio.as_slice());
         loop {
@@ -452,5 +456,17 @@ mod tests {
         assert_eq!((unzip.data.as_slice(), unzip.mode, unzip.gid), (b"recovery".as_slice(), S_IFLNK | 0o755, 2000));
         assert_eq!(back.entries.len(), count, "no second entry of the name");
         assert!(back.find("system/bin/ziptool").is_some(), "what it pointed to stays");
+    }
+
+    #[test]
+    fn decode_reads_a_gzip_compressed_ramdisk() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("system/bin/recovery", 0o750, b"gzipped".to_vec()).unwrap();
+        let archive = rd.archive().unwrap();
+        let mut gz = Vec::new();
+        flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default()).write_all(&archive).unwrap();
+        let back = Ramdisk::decode(&gz).unwrap();
+        let bin = back.find("system/bin/recovery").unwrap();
+        assert_eq!((bin.mode, bin.data.as_slice()), (S_IFREG | 0o750, b"gzipped".as_slice()));
     }
 }

@@ -411,13 +411,10 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Data { credential, close: false } => {
             use skyward_crypto::data;
-            let binder = skyward_binder::driver::Binder::open()?;
             // A partition the phone's table has encrypted in no way opens
             // with no key service.
-            let service = match data::keyed()? {
-                true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
-                false => None,
-            };
+            let binder = data::keyed()?.then(skyward_binder::driver::Binder::open).transpose()?;
+            let service = binder.as_ref().map(skyward_crypto::keymint::KeyMint::open).transpose()?;
             let opening = data::open_without_credential(service.as_ref())?;
             match &opening.mounted {
                 Some(mounted) => {
@@ -535,7 +532,8 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
 /// among the phone's partitions: where what the partitions say could not
 /// be made out, the phone's devices are up before that is said.
 #[cfg(target_os = "android")]
-fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<()> {
+fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<Vec<skyward_config::Service>> {
+    ensure_binderfs()?;
     let nodes = skyward_sys::ueventd::apply()?;
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
     let props = skyward_info::installed_props(slot)?;
@@ -547,11 +545,17 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     {
         skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
     }
-    let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
+    let mut services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
     // The drivers ask for their firmware by name, and the kernel looks only
     // in folders of its own unless told to pass on what it does not find
     // there to ueventd, which looks in the recovery's firmware folders.
-    std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
+    match std::fs::write(FIRMWARE_FALLBACK, "1") {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            skyward_sys::kmsg(&format!("{FIRMWARE_FALLBACK} is absent; leaving firmware loading as the kernel handles it"))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}")),
+    }
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition)?;
     }
@@ -574,16 +578,41 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     }
     // What the phone describes is known wherever its partitions could be
     // read at all; what they say of its keys may still not be.
-    let (described, found) = match found {
-        Ok(found) => (found.described, found.steps),
-        Err(e) => (Vec::new(), Err(e)),
+    let (described, hardware_directory, found) = match found {
+        Ok(found) => (found.described, found.hardware_directory, found.steps),
+        Err(e) => (Vec::new(), None, Err(e)),
     };
     // What either service directory has to know of, it has to know before
     // anything registers with it, so both are told of the configuration's
     // programs and of those that use the phone's keys together.
     let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
-    let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
-    let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    let mut hardware: Vec<String> = services
+        .iter()
+        .map(|p| &p.service)
+        .chain(&key_programs)
+        .filter_map(|s| s.ready_hardware_service.clone())
+        .collect();
+    let mut extra_programs = Vec::new();
+    if let Some(wlan) = &cfg.wlan
+        && wlan.service.contains('@')
+    {
+        if !hardware.contains(&wlan.service) {
+            hardware.push(wlan.service.clone());
+        }
+        // Start hwservicemanager when a HIDL WLAN supplicant needs it and
+        // neither the device services nor key steps will start it.
+        let has_hwsm = services
+            .iter()
+            .map(|p| &p.service)
+            .chain(&key_programs)
+            .any(|s| s.path.ends_with("/hwservicemanager"));
+        if !has_hwsm
+            && let Some(dir) = hardware_directory
+        {
+            extra_programs.push(dir.service.clone());
+            services.push(dir);
+        }
+    }
     if !hardware.is_empty() {
         secure::prepare_hardware_directory(&hardware)?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
@@ -594,11 +623,20 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // supplicant registers whenever the WLAN is turned on, and the
     // directory can no longer start again by then: the key service
     // registers with it below, and nothing would register that again.
-    let mut registering: Vec<String> = programs().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
+    let mut registering: Vec<String> = services
+        .iter()
+        .map(|p| &p.service)
+        .chain(&key_programs)
+        .flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned())
+        .collect();
     if found.as_deref().is_ok_and(keys::serves_elements) {
         registering.push(skyward_omapi::SERVICE.to_string());
     }
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
+    if let Some(wlan) = &cfg.wlan
+        && !wlan.service.contains('@')
+    {
+        registering.push(wlan.service.clone());
+    }
     // A program may register more than the recovery waits for, as the
     // WLAN's supplicant registers its maker's own service beside
     // Android's, and ends where the directory turns one of them away. So
@@ -607,20 +645,75 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     let mut told = registering.clone();
     told.extend(described.into_iter().filter(|name| !registering.contains(name)));
     if !told.is_empty() {
-        secure::publish_descriptions(&told)?;
-        skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
+        if registering.is_empty() && !services::reachable() {
+            skyward_sys::kmsg("the service directory is not running; skipping AIDL service descriptions")?;
+        } else {
+            secure::publish_descriptions(&told)?;
+            skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
+        }
     }
     let libraries = secure::libraries()?;
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
     services::start(&services, libraries.as_deref())?;
-    let steps = found.context("make out from the phone's partitions how its keys are used")?;
-    for line in keys::describe(&steps) {
-        skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
+    match found {
+        Ok(steps) => {
+            for line in keys::describe(&steps) {
+                skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
+            }
+            keys::start(&steps, &module_folders(cfg)?)?;
+            agree_on_the_notes_key(&registering)?;
+        }
+        Err(e) => {
+            skyward_sys::kmsg(&format!("keys not brought up: {e:#}"))?;
+        }
     }
-    keys::start(&steps, &module_folders(cfg)?)?;
-    agree_on_the_notes_key(&registering)
+    Ok(extra_programs)
+}
+
+/// Mount binderfs and expose /dev/{binder,hwbinder,vndbinder} when the
+/// stock recovery init.rc leaves binderfs unmounted (as on Android 11
+/// recovery-in-boot devices like Xiaomi 11 Ultra).
+#[cfg(target_os = "android")]
+fn ensure_binderfs() -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::fs::PermissionsExt;
+
+    if Path::new("/dev/binder").exists() && Path::new("/dev/hwbinder").exists() {
+        return Ok(());
+    }
+    let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap_or_default();
+    if !filesystems.lines().any(|line| line.split_whitespace().last() == Some("binder")) {
+        return Ok(());
+    }
+    let mount_point = Path::new("/dev/binderfs");
+    std::fs::create_dir_all(mount_point).with_context(|| format!("make {}", mount_point.display()))?;
+    std::fs::set_permissions(mount_point, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("open {} to every user", mount_point.display()))?;
+    if !skyward_block::mount::is_mount_point(mount_point)? {
+        let src = CString::new("binder").expect("no nul");
+        let dst = CString::new("/dev/binderfs").expect("no nul");
+        let fstype = CString::new("binder").expect("no nul");
+        let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("mount binderfs on /dev/binderfs");
+        }
+    }
+    for name in ["binder", "hwbinder", "vndbinder"] {
+        let node = mount_point.join(name);
+        if node.exists() {
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o666))
+                .with_context(|| format!("open {} to every program", node.display()))?;
+            let link = Path::new("/dev").join(name);
+            if std::fs::symlink_metadata(&link).is_err() {
+                std::os::unix::fs::symlink(&node, &link)
+                    .with_context(|| format!("point {} at {}", link.display(), node.display()))?;
+            }
+        }
+    }
+    skyward_sys::kmsg("mounted binderfs at /dev/binderfs")?;
+    Ok(())
 }
 
 /// How long a file handed over may take to be there once the modules are
@@ -892,11 +985,12 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             }
             let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
-            let programs = steps.map(keys::programs).unwrap_or_default();
+            let mut programs = steps.map(keys::programs).unwrap_or_default();
             // Without them the screen still shows and the keys still work,
             // so this reason goes to the kernel log as well.
-            if let Err(e) = bring_up(cfg, slot, found) {
-                skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
+            match bring_up(cfg, slot, found) {
+                Ok(extra) => programs.extend(extra),
+                Err(e) => skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?,
             }
             Ok(programs)
         }

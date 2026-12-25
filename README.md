@@ -142,6 +142,7 @@ not been verified.
 | 🚧 REDMI K90 Ultra | `warsaw` | OS3.0.309.0.WHPCNXM (Android 16) |
 | 🚧 REDMI K100 Pro | `athens` | OS4.0.4.0.XPICNXM (Android 17) |
 | 🚧 REDMI K100 Pro Max | `songyuan` | OS4.0.4.0.XGNCNXM (Android 17) |
+| 🚧 Xiaomi 11 Ultra | `star` | OS2.0.7.0.UKACNXM (Android 14, recovery-in-boot) |
 
 ## Installing Skyward
 

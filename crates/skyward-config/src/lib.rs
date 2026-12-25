@@ -92,15 +92,19 @@ pub struct DeviceConfig {
 }
 
 /// The stock build a recovery is made on: the phone maker's full update
-/// package of it, whose recovery partition the recovery is built on top
-/// of, and that partition as it should come out of the package.
+/// package of it, whose recovery or boot partition the recovery is built
+/// on top of, and that partition as it should come out of the package.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Stock {
     /// The build's version, such as OS4.0.4.0.XPACNXM.
     pub version: String,
     /// Where the package is downloaded from, over HTTPS.
     pub package: String,
-    /// The recovery partition's SHA-256, in lowercase hex.
+    /// The partition the recovery is built on: "recovery" on phones with
+    /// one, or "boot" on phones whose recovery lives in boot.
+    #[serde(default = "default_stock_partition")]
+    pub partition: String,
+    /// The partition's SHA-256, in lowercase hex.
     pub recovery: String,
 }
 
@@ -344,9 +348,14 @@ impl Default for Modules {
 }
 
 /// The touchscreen, on phones whose touch controller is to be told
-/// something before a recovery can read touches from it.
+/// something before a recovery can read touches from it, or that expose
+/// more than one direct multitouch input device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Touch {
+    /// Exact evdev device name to bind as the touchscreen, when the phone
+    /// has more than one direct multitouch input device.
+    #[serde(default)]
+    pub device: Option<String>,
     /// What is written once the touchscreen's input device has appeared,
     /// each value to its file: the driver makes that device as the last
     /// step of starting the controller.
@@ -507,6 +516,10 @@ fn default_module_sources() -> Vec<String> {
     vec!["vendor_boot".into(), "vendor_dlkm".into(), "vendor".into()]
 }
 
+fn default_stock_partition() -> String {
+    "recovery".into()
+}
+
 /// The phone a device configuration is for, read on its own: the
 /// configuration a newer build of Skyward carries may hold what this build
 /// does not read.
@@ -615,6 +628,11 @@ impl DeviceConfig {
                 "[stock] package: {} is not an HTTPS address of the full package of {}",
                 stock.package,
                 stock.version
+            );
+            ensure!(
+                matches!(stock.partition.as_str(), "recovery" | "boot"),
+                "[stock] partition: {} is neither \"recovery\" nor \"boot\"",
+                stock.partition
             );
             ensure!(
                 stock.recovery.len() == 64 && stock.recovery.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
@@ -876,6 +894,7 @@ mod tests {
             (include_str!("../../../devices/miro.toml"), "OS3.0.305.0.WOMCNXM"),
             (include_str!("../../../devices/annibale.toml"), "OS3.0.307.0.WPKCNXM"),
             (include_str!("../../../devices/warsaw.toml"), "OS3.0.309.0.WHPCNXM"),
+            (include_str!("../../../devices/star.toml"), "OS2.0.7.0.UKACNXM"),
         ] {
             let stock = DeviceConfig::parse(text).unwrap().stock.expect("a stock build to build on");
             assert_eq!(stock.version, version);
@@ -887,7 +906,10 @@ mod tests {
     fn a_stock_build_is_a_full_package_over_https_and_a_sha_256() {
         let ok = "[device]\ncodename = \"x\"\n[stock]\nversion = \"OS1.0.1.0.XXXCNXM\"\npackage = \"https://d.example/OS1.0.1.0.XXXCNXM/x-ota_full-OS1.0.1.0.XXXCNXM-user-16.0-0123456789.zip\"\n";
         let hash = "faa425b10231a0cfe2d74ff34f344f032ee2d891ea5e9420bf4e67cd86d622a7";
-        assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{hash}\"\n")).is_ok());
+        let parsed = DeviceConfig::parse(&format!("{ok}recovery = \"{hash}\"\n")).unwrap().stock.unwrap();
+        assert_eq!(parsed.partition, "recovery");
+        assert!(DeviceConfig::parse(&format!("{ok}partition = \"boot\"\nrecovery = \"{hash}\"\n")).is_ok());
+        assert!(DeviceConfig::parse(&format!("{ok}partition = \"init_boot\"\nrecovery = \"{hash}\"\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{}\"\n", hash.to_uppercase())).is_err(), "in lowercase");
         assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{}\"\n", &hash[1..])).is_err(), "too short");
         let plain = ok.replace("https://", "http://");

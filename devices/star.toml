@@ -1,0 +1,81 @@
+[device]
+codename = "star"
+brand = "Xiaomi"
+model = "Xiaomi 11 Ultra"
+ab = true
+soc = { hans = "骁龙®888移动平台", hant = "Snapdragon® 888 行動平台", en = "Snapdragon® 888 Mobile Platform" }
+os_version_prop = "ro.mi.os.version.incremental"
+
+[display]
+width = 1440
+height = 3200
+density = 560
+diagonal = 6.81
+corner_radius = 184
+
+[touch]
+# Ignore the rear screen's cyttsp5_mt multitouch input device.
+device = "fts"
+
+[modules]
+# Drivers are built into the custom Linux 6.18.65 kernel.
+load = []
+
+[firmware]
+partition = "modem"
+
+[partitions]
+mounted = ["persist"]
+
+# WLAN: QCA6490 over PCIe with cnss2 and qca_cld3_wlan built into the
+# 6.18.65 kernel. Writing fs_ready kicks off cold boot calibration via
+# /sys/kernel/cnss, and writing ON to /dev/wlan brings up wlan0 after the
+# configuration and MAC address are placed in /etc/firmware/wlan/qca_cld/wlan/.
+# Vendor wpa_supplicant registers HIDL ISupplicant@1.3 with hwservicemanager.
+[wlan]
+modules = []
+writes = [
+    { path = "/sys/kernel/cnss/fs_ready", value = "1" },
+    { path = "/dev/wlan", value = "ON" },
+]
+firmware = [
+    { name = "wlan/qca_cld/wlan/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/wlan/WCNSS_qcom_cfg.ini" },
+    { name = "wlan/qca_cld/wlan/wlan_mac.bin", path = "/mnt/vendor/persist/wlan_mac.bin", optional = true },
+]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = [
+    "/vendor/lib64",
+    "/system/lib64",
+    "/apex/com.android.vndk.v30/lib64",
+    "/mnt/system/system/lib64/bootstrap",
+    "/mnt/system/system/lib64",
+]
+service = "android.hardware.wifi.supplicant@1.3::ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# The update server the stock updater of the Chinese system asks.
+[update]
+server = "https://update.miui.com/updates/miotaV3.php"
+
+# star is recovery-in-boot (boot header v3, 192 MiB) with no separate
+# recovery or init_boot partition.
+[stock]
+version = "OS2.0.7.0.UKACNXM"
+package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS2.0.7.0.UKACNXM/star-ota_full-OS2.0.7.0.UKACNXM-user-14.0-ac1c7f7203.zip"
+partition = "boot"
+recovery = "26e0bdbdf9a2e5b6e4ae6efed8d926678e7ff0393222e9738fff168ddb461d28"
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = ["vendor/tzstorage", "vendor/qtee", "vendor/fingerprint", "vendor/fpc", "vendor/goodix"]
+
+[wipe]
+logs = [
+    "/data/miuilog",
+    "/data/vendor/diag",
+    "/data/vendor/log",
+    "/data/vendor/tombstones",
+    "/data/vendor/ramdump",
+    "/data/vendor/wlan_logs",
+]

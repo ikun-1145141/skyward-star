@@ -421,17 +421,43 @@ pub mod kms {
         Ok(out)
     }
 
+    /// Choose the connected built-in panel: preferring one whose preferred
+    /// mode (or else any mode) matches `target`, and falling back to the
+    /// largest panel by pixel area so dual-display phones pick their main
+    /// screen rather than a small rear display.
+    fn select_panel(card: &Card, res: &drm::control::ResourceHandles, target: Option<(u32, u32)>, probe: bool, with_encoder: bool) -> Result<connector::Info> {
+        let mut panels = Vec::new();
+        for &h in res.connectors() {
+            let info = card.get_connector(h, probe).context("read connector")?;
+            if is_panel(info.interface()) && info.state() == connector::State::Connected && (!with_encoder || info.current_encoder().is_some()) {
+                panels.push(info);
+            }
+        }
+        let preferred_size = |c: &connector::Info| {
+            c.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).map(|m| (u32::from(m.size().0), u32::from(m.size().1)))
+        };
+        if let Some(target) = target {
+            if let Some(pos) = panels.iter().position(|c| preferred_size(c) == Some(target)) {
+                return Ok(panels.swap_remove(pos));
+            }
+            if let Some(pos) = panels.iter().position(|c| c.modes().iter().any(|m| (u32::from(m.size().0), u32::from(m.size().1)) == target)) {
+                return Ok(panels.swap_remove(pos));
+            }
+        }
+        let area = |c: &connector::Info| -> u64 {
+            preferred_size(c)
+                .or_else(|| c.modes().iter().map(|m| (u32::from(m.size().0), u32::from(m.size().1))).max_by_key(|&(w, h)| u64::from(w) * u64::from(h)))
+                .map_or(0, |(w, h)| u64::from(w) * u64::from(h))
+        };
+        panels.into_iter().max_by_key(area).ok_or_else(|| anyhow!("no connected built-in panel"))
+    }
+
     /// The panel connector's CRTC, from the encoder driving it.
     fn panel_crtc(card: &Card) -> Result<drm::control::crtc::Handle> {
         let res = card.resource_handles().context("read KMS resources")?;
-        for &h in res.connectors() {
-            let info = card.get_connector(h, false).context("read connector")?;
-            if is_panel(info.interface()) && info.state() == connector::State::Connected {
-                let encoder = info.current_encoder().ok_or_else(|| anyhow!("the panel has no encoder; is anything showing?"))?;
-                return card.get_encoder(encoder).context("read encoder")?.crtc().ok_or_else(|| anyhow!("the panel's encoder drives no CRTC"));
-            }
-        }
-        Err(anyhow!("no connected built-in panel"))
+        let info = select_panel(card, &res, None, false, true).map_err(|_| anyhow!("no connected built-in panel with an encoder; is anything showing?"))?;
+        let encoder = info.current_encoder().ok_or_else(|| anyhow!("the panel has no encoder; is anything showing?"))?;
+        card.get_encoder(encoder).context("read encoder")?.crtc().ok_or_else(|| anyhow!("the panel's encoder drives no CRTC"))
     }
 
     /// The framebuffer the panel scans out right now, as tightly packed RGBA
@@ -516,18 +542,14 @@ pub mod kms {
 
     impl KmsSurface {
         pub fn open(path: &str) -> Result<Self> {
+            Self::open_for(path, None)
+        }
+
+        pub fn open_for(path: &str, target: Option<(u32, u32)>) -> Result<Self> {
             let card = open_card(path)?;
             let res = card.resource_handles().context("read KMS resources")?;
 
-            let mut panel = None;
-            for &h in res.connectors() {
-                let info = card.get_connector(h, true).context("read connector")?;
-                if is_panel(info.interface()) && info.state() == connector::State::Connected {
-                    panel = Some(info);
-                    break;
-                }
-            }
-            let conn = panel.ok_or_else(|| anyhow!("no connected built-in panel"))?;
+            let conn = select_panel(&card, &res, target, true, false)?;
             let preferred = conn
                 .modes()
                 .iter()
