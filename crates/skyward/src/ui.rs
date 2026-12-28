@@ -67,6 +67,9 @@ const LEAVE_AFTER_MS: u64 = 1500;
 /// none by then, the pages are worked with the keys, their light shown.
 const TOUCH_WAIT: Duration = Duration::from_secs(5);
 
+/// How long to wait for the DRM display device and its panel to come up.
+const DRM_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a panel gone dark rests, ready to light again at once, before
 /// the display turns off; the phone's own system keeps its panel dozing
 /// about as long after the screen goes off.
@@ -1432,7 +1435,31 @@ impl<'a> Pages<'a> {
             skyward_info::DeviceInfo::of_config(cfg, battery)
         });
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open_for("/dev/dri/card0", Some((cfg.display.width, cfg.display.height)))?;
+        let mut backlight = match Backlight::open() {
+            Ok(mut bl) => {
+                if let Err(e) = bl.show(None) {
+                    skyward_sys::kmsg(&format!("the backlight did not mute before opening the display: {e:#}"))?;
+                }
+                Some(bl)
+            }
+            Err(_) => None,
+        };
+        let _ = skyward_sys::wait_file(Path::new("/dev/dri/card0"), DRM_WAIT);
+        let drm_deadline = Instant::now() + DRM_WAIT;
+        let mut drm_err = skyward_sys::ToldOnce::new();
+        let mut surface = loop {
+            match KmsSurface::open_for("/dev/dri/card0", Some((cfg.display.width, cfg.display.height))) {
+                Ok(surface) => break surface,
+                Err(err) if Instant::now() < drm_deadline => {
+                    let msg = format!("{err:#}");
+                    if drm_err.untold(Some(&msg)) {
+                        let _ = skyward_sys::kmsg(&format!("the display is not ready yet, retrying: {msg}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1440,11 +1467,13 @@ impl<'a> Pages<'a> {
         // panel rested then, so the panel is put to rest and woken with a dark
         // frame, as every later wake wakes it, before the touchscreen is taken
         // in and told its settings: a controller at rest answers none of them.
+        // Push a black frame and settle on every start so the panel never
+        // scans out uninitialized memory before the first UI frame.
         if skyward_sys::runs_again() {
             surface.rest()?;
-            surface.present(&Canvas::new(w, h))?;
-            surface.settle()?;
         }
+        surface.present(&Canvas::new(w, h))?;
+        surface.settle()?;
         eprintln!("display {}", surface.describe());
         let inputs = Inputs::open(w, h, cfg.touch.device.clone(), cfg.touch.writes.clone())?;
         let started = Instant::now();
@@ -1457,14 +1486,21 @@ impl<'a> Pages<'a> {
                 None
             }
         };
-        let backlight = match Backlight::open() {
-            Ok(backlight) => Some(backlight),
-            Err(e) => {
-                skyward_sys::kmsg(&format!("the backlight did not open, and the panel stays as bright as it is: {e:#}"))?;
-                missing.push(Missing::Brightness);
-                None
-            }
-        };
+        if backlight.is_none() {
+            backlight = match Backlight::open() {
+                Ok(mut bl) => {
+                    if let Err(e) = bl.show(None) {
+                        skyward_sys::kmsg(&format!("the backlight did not mute: {e:#}"))?;
+                    }
+                    Some(bl)
+                }
+                Err(e) => {
+                    skyward_sys::kmsg(&format!("the backlight did not open, and the panel stays as bright as it is: {e:#}"))?;
+                    missing.push(Missing::Brightness);
+                    None
+                }
+            };
+        }
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,

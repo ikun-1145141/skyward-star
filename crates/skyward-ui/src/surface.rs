@@ -652,6 +652,7 @@ pub mod kms {
                 if map == libc::MAP_FAILED {
                     return Err(std::io::Error::last_os_error()).context("mmap dumb buffer");
                 }
+                unsafe { std::ptr::write_bytes(map.cast::<u8>(), 0, len) };
                 Ok(Buf { db, fb, map: map.cast(), len })
             };
             let bufs = [make()?, make()?, make()?];

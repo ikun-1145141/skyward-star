@@ -53,6 +53,7 @@ const RECOVERY_PROGRAMS: [&str; 2] = ["system/bin/recovery", "sbin/recovery"];
 /// bootloader looks for it in the last bytes of the partition.
 const FOOTER_MAGIC: &[u8] = b"AVBf";
 const FOOTER_LEN: u64 = 64;
+const FOOTER_CLEAR: u64 = 4096;
 
 const CHUNK: usize = 1 << 20;
 
@@ -614,14 +615,43 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
     ensure!(len <= size, "the image is {len} bytes, more than the {size} its partition holds");
 
     let mut runs = layout.runs.clone();
-    if footer && !layout.sparse && len >= FOOTER_LEN && len < size {
-        let mut end = [0u8; FOOTER_LEN as usize];
-        image.seek(SeekFrom::Start(len - FOOTER_LEN)).context("seek to the image's end")?;
-        image.read_exact(&mut end).context("read the image's end")?;
-        if end.starts_with(FOOTER_MAGIC) {
+    if footer && !layout.sparse && len < size {
+        let mut has_footer = false;
+        if len >= FOOTER_LEN {
+            let mut end = [0u8; FOOTER_LEN as usize];
+            image.seek(SeekFrom::Start(len - FOOTER_LEN)).context("seek to the image's end")?;
+            image.read_exact(&mut end).context("read the image's end")?;
+            has_footer = end.starts_with(FOOTER_MAGIC);
+        }
+        if has_footer {
+            ensure!(size - len >= FOOTER_LEN, "the signed image leaves no room to move its footer to the end of its {size}-byte partition");
             runs.push(Run { at: len, len: size - len - FOOTER_LEN, source: Source::Fill([0; 4]) });
             runs.push(Run { at: size - FOOTER_LEN, len: FOOTER_LEN, source: Source::File(len - FOOTER_LEN) });
             runs.retain(|run| run.len != 0);
+        } else if size >= FOOTER_LEN {
+            // An unsigned image written over a partition that still holds a
+            // previous AVB footer leaves that footer pointing at overwritten
+            // bytes, causing the bootloader to reject the slot. Clear the tail
+            // when any slot still carries an AVBf footer or the image reached
+            // into the old footer region.
+            let mut stale = len > size - FOOTER_LEN;
+            if !stale {
+                let mut old = [0u8; FOOTER_LEN as usize];
+                for (path, f, _) in &mut outs {
+                    f.seek(SeekFrom::Start(size - FOOTER_LEN)).with_context(|| format!("seek to the end of {}", path.display()))?;
+                    f.read_exact(&mut old).with_context(|| format!("read the end of {}", path.display()))?;
+                    if old.starts_with(FOOTER_MAGIC) {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if stale {
+                let tail = len.max(size.saturating_sub(FOOTER_CLEAR));
+                if tail < size {
+                    runs.push(Run { at: tail, len: size - tail, source: Source::Fill([0; 4]) });
+                }
+            }
         }
     }
     let total = runs.iter().map(|run| run.len).sum::<u64>() * outs.len() as u64 * 2;
@@ -1170,6 +1200,41 @@ mod tests {
         let total = image.len() as u64 * 4;
         assert_eq!(seen.last(), Some(&(total, total)));
         assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn an_unsigned_image_clears_a_stale_avb_footer_at_the_partition_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 16 * 4096;
+        let slots = [partition(dir.path(), "boot_a", size), partition(dir.path(), "boot_b", size)];
+        // Plant an old AVBf footer only in slot a; both slots must have the
+        // tail cleared so the shared write/verify pass stays consistent.
+        let mut old = vec![0xaa; size];
+        old[size - FOOTER_LEN as usize..size - FOOTER_LEN as usize + 4].copy_from_slice(FOOTER_MAGIC);
+        old[size - FOOTER_LEN as usize + 4..].fill(0x55);
+        std::fs::write(&slots[0], &old).unwrap();
+
+        let image = vec![0x11u8; 2 * 4096 + 123];
+        flash_all(&image, &slots).unwrap();
+        let tail = size - FOOTER_CLEAR as usize;
+        for slot in &slots {
+            let got = std::fs::read(slot).unwrap();
+            assert_eq!(&got[..image.len()], &image[..]);
+            assert!(got[image.len()..tail].iter().all(|&b| b == 0xaa), "middle bytes stay untouched");
+            assert!(got[tail..].iter().all(|&b| b == 0), "trailing 4096 bytes must be zeroed with no AVBf left");
+        }
+    }
+
+    #[test]
+    fn a_signed_image_without_room_for_its_footer_fails_instead_of_underflowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 8192;
+        let slots = [partition(dir.path(), "boot_a", size)];
+        let mut image = vec![0x11u8; size - 32];
+        let start = image.len() - FOOTER_LEN as usize;
+        image[start..start + 4].copy_from_slice(FOOTER_MAGIC);
+        let err = flash_all(&image, &slots).unwrap_err();
+        assert!(err.to_string().contains("no room"), "{err:#}");
     }
 
     #[test]
